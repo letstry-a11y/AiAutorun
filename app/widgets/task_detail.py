@@ -65,7 +65,7 @@ class TaskDetailWidget(QWidget):
         can_edit = task.status != "running"
         self._btn_run.setEnabled(can_run)
         self._btn_edit.setEnabled(can_edit)
-        self._btn_delete.setEnabled(can_edit)
+        self._btn_delete.setEnabled(True)
 
         html = f"""
         <b>\u6807\u9898:</b> {_esc(task.title)}<br>

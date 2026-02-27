@@ -1,0 +1,21 @@
+=== Task #32: 技术栈清单 ===
+Time: 20260228_001959
+Prompt:
+| 分类 | 技术选型 |
+|------|---------|
+| 后端框架 | FastAPI（高性能，原生异步支持） |
+| 服务端数据库 | PostgreSQL（关系型，支持复杂查询） |
+| 客户端数据库 | SQLite（轻量，无需独立服务） |
+| 对象存储 | 本地文件系统（初期）/ MinIO（后期扩展） |
+| 文件监控 | Watchdog |
+| 网络请求 | httpx（支持 HTTP/2 和 async） |
+| 数据序列化 | Pydantic v2 |
+| 并发处理 | asyncio |
+| 认证 | JWT（python-jose） |
+| 密码哈希 | bcrypt（passlib） |
+| 数据库迁移 | Alembic |
+| 容器化 | Docker + Docker Compose |
+
+============================================================
+
+(no output)

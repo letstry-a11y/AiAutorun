@@ -1,0 +1,74 @@
+=== Task #29: 第三阶段：客户端扫描器与监控（Client Agent） ===
+Time: 20260228_001948
+Prompt:
+**阶段目标**：让客户端感知本地文件的变化。
+
+---
+
+#### Task 3.1：本地索引库
+
+**目标**：在客户端建立本地文件状态数据库。
+
+**实现要点**：
+- 使用 SQLite（`~/.sync/local_index.db`）记录同步状态
+- 表结构：`FileRecord(path, mtime, size, last_synced_hash, status)`
+- `status` 枚举：`synced / modified / new / deleted`
+- 提供 CRUD 接口：`get_record`, `upsert_record`, `mark_deleted`
+
+**涉及文件**：
+- `client/index/local_db.py`
+- `client/index/models.py`
+
+**验收标准**：
+- 首次运行时自动创建数据库文件
+- 可正确记录和查询文件状态
+- 并发读写安全（WAL 模式）
+
+---
+
+#### Task 3.2：全量扫描逻辑
+
+**目标**：启动时扫描同步文件夹，找出变化的文件。
+
+**实现要点**：
+- 递归遍历同步目录，获取所有文件的 `path + mtime + size`
+- 与本地索引库对比，分类为：新增 / 修改（mtime 变化）/ 删除（索引有但磁盘无）
+- 输出变更列表 `List[ChangeEvent]`
+- 忽略规则支持（`.syncignore` 文件，类似 `.gitignore`）
+
+**涉及文件**：
+- `client/scanner/full_scan.py`
+- `client/scanner/ignore_rules.py`
+
+**验收标准**：
+- 新增文件能被正确检测
+- 修改文件（仅更新 mtime）能被检测，未修改文件不在变更列表
+- 删除文件能被检测
+- `.syncignore` 中的路径被跳过
+
+---
+
+#### Task 3.3：实时监控
+
+**目标**：用 Watchdog 监听文件系统事件，实现近实时同步。
+
+**实现要点**：
+- 集成 `watchdog` 库，监听同步目录
+- 捕获事件类型：`FileCreatedEvent / FileModifiedEvent / FileDeletedEvent / FileMovedEvent`
+- 事件去抖：短时间内多次修改同一文件只触发一次（防止写入中触发）
+- 将事件推入线程安全的 `Queue`，由同步引擎消费
+
+**涉及文件**：
+- `client/watcher/fs_watcher.py`
+- `client/watcher/debouncer.py`
+
+**验收标准**：
+- 创建/修改/删除文件后 1 秒内事件进入队列
+- 快速连续写入同一文件只产生一个事件
+- 监控器可优雅停止（`stop()` 方法）
+
+---
+
+============================================================
+
+(no output)

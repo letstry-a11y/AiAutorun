@@ -45,6 +45,21 @@ class TaskFormDialog(QDialog):
         prio_layout.addStretch()
         layout.addLayout(prio_layout)
 
+        # Iterations
+        iter_layout = QHBoxLayout()
+        iter_layout.addWidget(QLabel("\u8fed\u4ee3\u6b21\u6570:"))
+        self._iterations_spin = QSpinBox()
+        self._iterations_spin.setRange(1, 100)
+        self._iterations_spin.setValue(1)
+        self._iterations_spin.setToolTip(
+            "1 = \u4ec5\u6267\u884c\u4e00\u6b21\uff08\u9ed8\u8ba4\uff09\n"
+            "> 1 = \u6bcf\u8f6e\u5b8c\u6210\u540e\u8be2\u95ee Claude \u662f\u5426\u7ee7\u7eed\u4f18\u5316\n"
+            "Claude \u56de\u590d [DONE] \u65f6\u63d0\u524d\u7ed3\u675f"
+        )
+        iter_layout.addWidget(self._iterations_spin)
+        iter_layout.addStretch()
+        layout.addLayout(iter_layout)
+
         # Buttons
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._validate_and_accept)
@@ -56,6 +71,7 @@ class TaskFormDialog(QDialog):
             self._title_edit.setText(task.title)
             self._prompt_edit.setPlainText(task.prompt)
             self._priority_spin.setValue(task.priority)
+            self._iterations_spin.setValue(task.max_iterations)
 
     def _validate_and_accept(self):
         if not self._title_edit.text().strip():
@@ -71,4 +87,5 @@ class TaskFormDialog(QDialog):
             "title": self._title_edit.text().strip(),
             "prompt": self._prompt_edit.toPlainText().strip(),
             "priority": self._priority_spin.value(),
+            "max_iterations": self._iterations_spin.value(),
         }

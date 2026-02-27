@@ -1,0 +1,15 @@
+=== Task #9: 你好 ===
+Time: 20260227_234109
+Prompt:
+我希望能够创建一个hello的程序，并进行单元测试
+
+============================================================
+
+你希望使用哪种编程语言？
+
+- **Python** - hello.py + pytest
+- **JavaScript/Node.js** - hello.js + Jest  
+- **Go** - hello.go + 内置 testing 包
+- **Java** - Hello.java + JUnit
+
+请告诉我你的选择，我将为你创建对应的程序和单元测试。如果没有特别偏好，我可以默认使用 **Python**。

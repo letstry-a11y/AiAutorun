@@ -1,0 +1,73 @@
+=== Task #28: 第二阶段：内容寻址存储（CAS - Content Addressable Storage） ===
+Time: 20260228_001945
+Prompt:
+**阶段目标**：处理文件的物理存储，确保同一份数据只存储一次。
+
+---
+
+#### Task 2.1：分块逻辑实现
+
+**目标**：编写文件分块工具，生成块指纹。
+
+**实现要点**：
+- 将文件切分为固定大小的块（默认 4MB，可配置）
+- 对每个块计算 SHA-256 哈希作为唯一标识
+- 最后一块允许小于 4MB
+- 提供 `chunk_file(path) -> List[BlockInfo]` 接口
+- `BlockInfo`：`{hash: str, data: bytes, index: int, size: int}`
+
+**涉及文件**：
+- `shared/chunker.py`
+- `shared/models.py`（BlockInfo 数据类）
+
+**验收标准**：
+- 对同一文件多次分块结果完全一致
+- 修改文件一个字节后，仅对应块的哈希发生变化
+- 单元测试覆盖边界情况（空文件、单块文件、多块文件）
+
+---
+
+#### Task 2.2：块存储 API
+
+**目标**：实现块的查重检查和上传接口。
+
+**实现要点**：
+- `POST /sync/check-hashes`：接收哈希列表，返回服务端已有哪些块（秒传判断）
+- `POST /sync/upload-block`：接收块数据，保存到存储路径，记录到 `Block` 表
+- 上传前验证块哈希与内容是否一致（防止数据损坏）
+
+**涉及接口**：
+- `POST /sync/check-hashes` → `{existing: [hash1, hash2, ...], missing: [...]}`
+- `POST /sync/upload-block` → `{block_id, hash, stored: true}`
+
+**验收标准**：
+- 已上传的块通过 check-hashes 正确识别（不重复传输）
+- 上传块后可在数据库查到对应记录
+- 哈希不匹配时返回 `400 Bad Request`
+
+---
+
+#### Task 2.3：存储路径优化
+
+**目标**：优化文件系统布局，防止单目录文件过多。
+
+**实现要点**：
+- 根据哈希前两位创建子目录：`storage/af/af12abc...bin`
+- 路径生成函数：`get_block_path(hash: str) -> Path`
+- 目录自动创建（`mkdir -p`）
+- 配置存储根目录（从环境变量读取）
+
+**涉及文件**：
+- `server/storage/local_storage.py`
+- `server/core/config.py`（`STORAGE_ROOT` 配置项）
+
+**验收标准**：
+- 上传 1000 个块后，存储目录下子目录均衡分布
+- 根据哈希可确定性地计算出存储路径
+- 块文件可通过路径正确读取
+
+---
+
+============================================================
+
+(no output)

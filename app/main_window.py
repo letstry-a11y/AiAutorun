@@ -154,6 +154,12 @@ class MainWindow(QMainWindow):
 
         toolbar.addSeparator()
 
+        # Iteration progress label (hidden when not iterating)
+        self._iter_label = QLabel("")
+        self._iter_label.setObjectName("workdirLabel")
+        self._iter_label.setVisible(False)
+        toolbar.addWidget(self._iter_label)
+
         # Status indicator
         self._status_indicator = QLabel("  \u25cf \u5c31\u7eea")
         self._status_indicator.setObjectName("statusIndicator")
@@ -187,6 +193,7 @@ class MainWindow(QMainWindow):
         self._runner.task_failed.connect(self._on_task_failed)
         self._runner.status_changed.connect(self._on_status_changed)
         self._runner.loop_waiting.connect(self._on_loop_waiting)
+        self._runner.iteration_progress.connect(self._on_iteration_progress)
 
     # ── Slots: Task management ──
 
@@ -197,7 +204,8 @@ class MainWindow(QMainWindow):
         dlg = TaskFormDialog(self)
         if dlg.exec() == TaskFormDialog.Accepted:
             data = dlg.get_data()
-            self._db.add_task(data["title"], data["prompt"], data["priority"])
+            self._db.add_task(data["title"], data["prompt"], data["priority"],
+                             data.get("max_iterations", 1))
             self._task_list.refresh()
             self._update_statusbar()
 
@@ -302,7 +310,12 @@ class MainWindow(QMainWindow):
     def _on_tool_called(self, name: str, detail: str):
         self._output_panel.append_tool(name, detail)
 
+    def _on_iteration_progress(self, current: int, max_iter: int):
+        self._iter_label.setText(f"  \u8fed\u4ee3 {current}/{max_iter}  ")
+        self._iter_label.setVisible(True)
+
     def _on_task_completed(self, task_id: int, result_info: dict):
+        self._iter_label.setVisible(False)
         self._result_panel.show_result(result_info)
         self._output_panel.append_info(f"\n\u4efb\u52a1 #{task_id} \u5b8c\u6210!")
         self._task_list.refresh()
@@ -310,6 +323,7 @@ class MainWindow(QMainWindow):
         self._update_statusbar()
 
     def _on_task_failed(self, task_id: int, error: str):
+        self._iter_label.setVisible(False)
         self._result_panel.show_error(error)
         self._output_panel.append_error(f"\u4efb\u52a1 #{task_id} \u5931\u8d25: {error[:200]}")
         self._task_list.refresh()

@@ -1,0 +1,16 @@
+=== Task #10: 写一个程序 ===
+Time: 20260227_234336
+Prompt:
+写一个hello 的程序，并通过所有测试；
+
+============================================================
+
+全部 3 个测试通过。
+
+**创建的文件：**
+
+- `hello.py` — 主程序，包含 `hello(name="World")` 函数
+- `test_hello.py` — 测试文件，3 个测试用例：
+  - `test_hello_default` — 默认调用返回 `"Hello, World!"`
+  - `test_hello_with_name` — 传入 `"Alice"` 返回 `"Hello, Alice!"`
+  - `test_hello_with_another_name` — 传入 `"Python"` 返回 `"Hello, Python!"`

@@ -12,7 +12,8 @@ QSS_PATH = os.path.join(APP_DIR, "resources", "style.qss")
 
 # Claude CLI
 CLAUDE_CMD = shutil.which("claude") or "claude"
-CLAUDE_ARGS = ["--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
+CLAUDE_ARGS = ["--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
+               "--context-window-percentage", "90"]
 MAX_TASK_TIMEOUT_SEC = 1800  # 30 minutes
 PAUSE_BETWEEN_TASKS_SEC = 3
 

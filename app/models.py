@@ -11,6 +11,7 @@ class Task:
     prompt: str = ""
     status: str = "pending"  # pending, running, done, failed, cancelled
     priority: int = 0
+    max_iterations: int = 1
     result: Optional[str] = None
     cost_usd: Optional[float] = None
     input_tokens: Optional[int] = None

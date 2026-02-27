@@ -1,11 +1,14 @@
-"""ClaudeRunner: QProcess-based Claude CLI executor with stream-json parsing."""
+"""ClaudeRunner: subprocess-based Claude CLI executor with stream-json parsing."""
 
 import json
 import os
+import queue
+import subprocess
+import threading
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .config import (
     CLAUDE_CMD,
@@ -20,21 +23,56 @@ from .models import Task
 
 
 class ClaudeRunner(QObject):
-    """Manages Claude CLI subprocess via QProcess with stream-json parsing."""
+    """Manages Claude CLI subprocess via subprocess + thread with stream-json parsing."""
 
     # Signals
-    turn_started = Signal(int, int, int)          # turn_number, input_tokens, output_tokens
-    text_received = Signal(str)                    # text fragment
-    tool_called = Signal(str, str)                 # tool_name, detail
-    task_started = Signal(int)                     # task_id
-    task_completed = Signal(int, dict)             # task_id, result_info
-    task_failed = Signal(int, str)                 # task_id, error
-    status_changed = Signal(str)                   # idle / running / stopping
-    loop_waiting = Signal(int)                     # seconds until next task
+    turn_started = Signal(int, int, int)      # turn_number, input_tokens, output_tokens
+    text_received = Signal(str)               # text fragment
+    tool_called = Signal(str, str)            # tool_name, detail
+    task_started = Signal(int)               # task_id
+    task_completed = Signal(int, dict)        # task_id, result_info
+    task_failed = Signal(int, str)            # task_id, error
+    status_changed = Signal(str)              # idle / running / stopping
+    loop_waiting = Signal(int)               # seconds until next task
+    iteration_progress = Signal(int, int)    # current_iter, max_iter
+
+    _MAX_CONTEXT_RETRIES = 3   # 上下文超限最多自动恢复次数
+
+    _CONTEXT_COMPACT_PROMPT = (
+        "上一次执行因上下文超出限制而中断。以下是中断前已完成的部分输出：\n\n"
+        "{partial_result}\n\n"
+        "---\n"
+        "请继续完成剩余任务。只需处理尚未完成的部分，不要重复已完成的工作。\n"
+        "如果所有工作均已完成，请在回复末尾单独一行输出 [DONE]。"
+    )
+
+    _CONTEXT_LIMIT_KEYWORDS = [
+        "context window",
+        "context limit",
+        "context_window",
+        "maximum context",
+        "token limit",
+        "too many tokens",
+        "prompt is too long",
+        "exceeds the maximum",
+    ]
+
+    _ITERATION_PROMPT = (
+        "以下是你上一轮的输出结果：\n\n"
+        "{last_result}\n\n"
+        "---\n"
+        "请按以下步骤继续工作：\n\n"
+        "1. **审查代码**：检查当前工作目录中的代码，找出可以改进的地方（性能、可读性、健壮性、边界情况等）。\n"
+        "2. **优化代码**：如有改进空间，直接修改代码文件，并在回复中输出修改后的完整代码。\n"
+        "3. **运行测试**：执行项目中所有测试用例，确保修改后代码仍然正确。若测试失败，修复问题直到全部通过。\n"
+        "4. **给出结论**：\n"
+        "   - 如果做了改进，输出完整的最终代码，并简要说明改进了什么、测试结果如何。\n"
+        "   - 如果代码已经足够好、无需进一步优化，输出当前完整代码，并在回复末尾单独一行输出 [DONE]。"
+    )
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._process: QProcess | None = None
+        self._proc: subprocess.Popen | None = None
         self._current_task: Task | None = None
         self._db = Database()
         self._status = "idle"
@@ -51,6 +89,23 @@ class ClaudeRunner(QObject):
         self._total_output_tokens = 0
         self._result_text = ""
         self._start_time = 0.0
+        self._last_result: dict | None = None
+
+        # Iteration state
+        self._current_iteration: int = 1
+        self._max_iterations: int = 1
+
+        # Context limit recovery state
+        self._context_limit_hit: bool = False
+        self._context_retries: int = 0
+
+        # Thread-safe queue: reader thread → main thread
+        self._line_queue: queue.Queue = queue.Queue()
+
+        # Timer to drain queue in main (Qt) thread
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setInterval(50)
+        self._drain_timer.timeout.connect(self._drain_queue)
 
         # Timeout timer
         self._timeout_timer = QTimer(self)
@@ -62,8 +117,9 @@ class ClaudeRunner(QObject):
         self._loop_timer.setSingleShot(True)
         self._loop_timer.timeout.connect(self._run_next_in_loop)
 
-        # Ensure log directory exists
         os.makedirs(LOG_DIR, exist_ok=True)
+
+    # ── Properties ──
 
     @property
     def status(self) -> str:
@@ -92,14 +148,12 @@ class ClaudeRunner(QObject):
     # ── Public API ──
 
     def start_task(self, task: Task):
-        """Start executing a single task."""
         if self.is_running:
             return
         self._stop_requested = False
         self._launch_task(task)
 
     def start_loop(self):
-        """Start auto-loop mode: run pending tasks one by one."""
         if self.is_running:
             return
         self._loop_mode = True
@@ -107,13 +161,12 @@ class ClaudeRunner(QObject):
         self._run_next_in_loop()
 
     def stop(self):
-        """Request stop. Kills current process if running."""
         self._stop_requested = True
         self._loop_mode = False
         self._loop_timer.stop()
-        if self._process and self._process.state() != QProcess.NotRunning:
+        if self._proc and self._proc.poll() is None:
             self._set_status("stopping")
-            self._process.kill()
+            self._proc.kill()
         else:
             self._set_status("idle")
 
@@ -121,36 +174,51 @@ class ClaudeRunner(QObject):
 
     def _launch_task(self, task: Task):
         self._current_task = task
+        self._current_iteration = 1
+        self._max_iterations = task.max_iterations
+        self._context_retries = 0   # 新任务重置恢复计数
         self._reset_parse_state()
         self._set_status("running")
 
-        # Update DB
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._db.update_task(task.id, status="running", started_at=now)
         self.task_started.emit(task.id)
+        if self._max_iterations > 1:
+            self.iteration_progress.emit(1, self._max_iterations)
 
-        # Build command
-        prompt = task.prompt
-        args = ["-p", prompt] + CLAUDE_ARGS
+        work_dir = self._work_dir if os.path.isdir(self._work_dir) else ROOT_DIR
+        cmd = [CLAUDE_CMD, "-p", task.prompt] + CLAUDE_ARGS
 
-        # Setup QProcess
-        self._process = QProcess(self)
-        self._process.setWorkingDirectory(self._work_dir)
+        # Build clean env: remove Claude Code nested-session markers
+        env = os.environ.copy()
+        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+            env.pop(key, None)
 
-        # Remove CLAUDECODE env var to avoid nested session detection
-        env = QProcess.systemEnvironment()
-        env = [e for e in env if not e.startswith("CLAUDECODE=")]
-        self._process.setEnvironment(env)
-
-        self._process.readyReadStandardOutput.connect(self._on_stdout)
-        self._process.readyReadStandardError.connect(self._on_stderr)
-        self._process.finished.connect(self._on_finished)
-        self._process.errorOccurred.connect(self._on_error)
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=work_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,   # merge stderr → stdout
+                env=env,
+                text=False,                 # binary mode — decode manually
+            )
+        except FileNotFoundError:
+            err = "Failed to start claude command. Is Claude CLI installed?"
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._db.update_task(task.id, status="failed", completed_at=now, error=err)
+            self.task_failed.emit(task.id, err)
+            self._current_task = None
+            self._set_status("idle")
+            return
 
         self._start_time = time.time()
         self._timeout_timer.start(MAX_TASK_TIMEOUT_SEC * 1000)
+        self._drain_timer.start()
 
-        self._process.start(CLAUDE_CMD, args)
+        # Start background reader thread
+        t = threading.Thread(target=self._reader_thread, daemon=True)
+        t.start()
 
     def _reset_parse_state(self):
         self._buffer = ""
@@ -160,31 +228,86 @@ class ClaudeRunner(QObject):
         self._total_input_tokens = 0
         self._total_output_tokens = 0
         self._result_text = ""
+        self._last_result = None
+        self._context_limit_hit = False  # 每次子进程重置检测标志
+
+    # ── Reader thread (background) ──
+
+    def _reader_thread(self):
+        """Runs in a background thread. Reads lines and puts them in queue."""
+        proc = self._proc
+        try:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                self._line_queue.put(("line", line))
+        except Exception as e:
+            self._line_queue.put(("error", str(e)))
+        finally:
+            proc.wait()
+            self._line_queue.put(("done", proc.returncode))
+
+    def _launch_iteration(self, task: Task, prompt: str):
+        """Start a new subprocess for an iteration (no DB status change)."""
+        self._reset_parse_state()
+        work_dir = self._work_dir if os.path.isdir(self._work_dir) else ROOT_DIR
+        cmd = [CLAUDE_CMD, "-p", prompt] + CLAUDE_ARGS
+
+        env = os.environ.copy()
+        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+            env.pop(key, None)
+
+        try:
+            self._proc = subprocess.Popen(
+                cmd, cwd=work_dir,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=env, text=False,
+            )
+        except FileNotFoundError:
+            err = "Failed to start claude command. Is Claude CLI installed?"
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._db.update_task(task.id, status="failed", completed_at=now, error=err)
+            self.task_failed.emit(task.id, err)
+            self._current_task = None
+            self._set_status("idle")
+            return
+
+        self._start_time = time.time()
+        self._timeout_timer.start(MAX_TASK_TIMEOUT_SEC * 1000)
+        self._drain_timer.start()
+        t = threading.Thread(target=self._reader_thread, daemon=True)
+        t.start()
+
+    @staticmethod
+    def _is_done_signal(text: str) -> bool:
+        """Return True if Claude's reply contains a [DONE] sentinel line."""
+        for line in text.splitlines():
+            if line.strip() == "[DONE]":
+                return True
+        return False
+
+    # ── Queue drain (main Qt thread, every 50 ms) ──
+
+    def _drain_queue(self):
+        try:
+            while True:
+                kind, data = self._line_queue.get_nowait()
+                if kind == "line":
+                    if data:
+                        self._parse_line(data)
+                elif kind == "error":
+                    self.text_received.emit(f"[读取错误] {data}")
+                elif kind == "done":
+                    self._drain_timer.stop()
+                    self._timeout_timer.stop()
+                    self._on_process_done(int(data))
+                    return
+        except queue.Empty:
+            pass
 
     # ── Stream parsing ──
 
-    def _on_stdout(self):
-        if not self._process:
-            return
-        data = self._process.readAllStandardOutput().data().decode("utf-8", errors="replace")
-        self._buffer += data
-
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            self._parse_line(line)
-
-    def _on_stderr(self):
-        if not self._process:
-            return
-        data = self._process.readAllStandardError().data().decode("utf-8", errors="replace")
-        # Stderr is informational, emit as text
-        if data.strip():
-            self.text_received.emit(f"[stderr] {data.strip()}")
-
     def _parse_line(self, line: str):
+
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
@@ -193,40 +316,39 @@ class ClaudeRunner(QObject):
 
         etype = event.get("type", "")
 
+        if etype == "system":
+            subtype = event.get("subtype", "")
+            subtype_lower = subtype.lower()
+            if "context" in subtype_lower:
+                if "compressed" in subtype_lower or "compact" in subtype_lower:
+                    # Claude 主动压缩了上下文，正常继续
+                    self.text_received.emit(f"\n[上下文已自动压缩: {subtype}]\n")
+                else:
+                    # 上下文超限
+                    self._context_limit_hit = True
+                    self.text_received.emit(f"\n[⚠ 上下文达到限制: {subtype}]\n")
+            return
+
         if etype == "assistant" and "message" in event:
             self._turn_count += 1
-            usage = event.get("message", {}).get("usage", {})
-            input_tok = usage.get("input_tokens", 0)
-            output_tok = usage.get("output_tokens", 0)
-            self._total_input_tokens += input_tok
-            self._total_output_tokens += output_tok
-            self.turn_started.emit(self._turn_count, input_tok, output_tok)
-
-        elif etype == "content_block_start":
-            cb = event.get("content_block", {})
-            if cb.get("type") == "tool_use":
-                self._current_tool = cb.get("name", "?")
-                self._tool_input_json = ""
-            elif cb.get("type") == "text":
-                self._current_tool = ""
-
-        elif etype == "content_block_delta":
-            delta = event.get("delta", {})
-            dtype = delta.get("type", "")
-
-            if dtype == "text_delta":
-                text = delta.get("text", "")
-                self._result_text += text
-                self.text_received.emit(text)
-
-            elif dtype == "input_json_delta":
-                self._tool_input_json += delta.get("partial_json", "")
-
-        elif etype == "content_block_stop":
-            if self._current_tool and self._tool_input_json:
-                self._emit_tool_info()
-                self._current_tool = ""
-                self._tool_input_json = ""
+            # Extract text and tool_use directly from message content blocks
+            content = event.get("message", {}).get("content", [])
+            for block in content:
+                btype = block.get("type", "")
+                if btype == "text":
+                    text = block.get("text", "")
+                    if text:
+                        self._result_text += text
+                        self.text_received.emit(text)
+                elif btype == "tool_use":
+                    self._current_tool = block.get("name", "?")
+                    try:
+                        self._tool_input_json = json.dumps(block.get("input", {}))
+                    except (TypeError, ValueError):
+                        self._tool_input_json = ""
+                    self._emit_tool_info()
+                    self._current_tool = ""
+                    self._tool_input_json = ""
 
         elif etype == "result":
             self._handle_result_event(event)
@@ -258,72 +380,139 @@ class ClaudeRunner(QObject):
 
         self.tool_called.emit(name, detail)
 
+    @classmethod
+    def _is_context_limit_text(cls, text: str) -> bool:
+        """检查文本是否包含上下文超限关键词。"""
+        text_lower = text.lower()
+        return any(kw in text_lower for kw in cls._CONTEXT_LIMIT_KEYWORDS)
+
     def _handle_result_event(self, event: dict):
-        self._result_text = event.get("result", self._result_text)
-        cost = event.get("cost_usd", 0)
+        result_text = event.get("result", "")
+        if result_text:
+            self._result_text = result_text
+
+        # 检测 result 事件中的上下文超限
+        is_error = event.get("is_error", False)
+        subtype = event.get("subtype", "")
+        if is_error or "context" in subtype.lower():
+            if "context" in subtype.lower() or self._is_context_limit_text(result_text):
+                self._context_limit_hit = True
+
+        cost = event.get("total_cost_usd") or event.get("cost_usd", 0)
         duration = event.get("duration_ms", 0)
         turns = event.get("num_turns", self._turn_count)
-
         usage = event.get("usage", {})
-        if usage:
-            self._total_input_tokens = usage.get("input_tokens", self._total_input_tokens)
-            self._total_output_tokens = usage.get("output_tokens", self._total_output_tokens)
-
-        # Store for _on_finished
+        input_tokens = usage.get("input_tokens", 0)
+        output_tokens = usage.get("output_tokens", 0)
+        cache_read = usage.get("cache_read_input_tokens", 0)
+        # Emit final summary as a dedicated signal reuse (turns=0 signals it's a summary)
+        # Don't emit turn_started here — result summary is shown via task_completed
         self._last_result = {
             "result": self._result_text[:5000],
             "cost_usd": cost,
             "duration_ms": duration,
             "num_turns": turns,
-            "input_tokens": self._total_input_tokens,
-            "output_tokens": self._total_output_tokens,
+            "input_tokens": input_tokens + cache_read,
+            "output_tokens": output_tokens,
         }
 
-    # ── Process lifecycle ──
+    # ── Process completion ──
 
-    def _on_finished(self, exit_code: int, exit_status):
-        self._timeout_timer.stop()
+    def _on_process_done(self, exit_code: int):
         task = self._current_task
         if not task:
             self._set_status("idle")
             return
 
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        result_info = getattr(self, "_last_result", None)
 
         if self._stop_requested:
-            # User cancelled
             self._db.update_task(task.id, status="cancelled", completed_at=now)
             self._set_status("idle")
             self._current_task = None
             return
 
-        if exit_code == 0 and result_info:
+        # ── 上下文超限：晚期检测（result_text 中的关键词） ──
+        if not self._context_limit_hit and self._result_text:
+            if self._is_context_limit_text(self._result_text):
+                self._context_limit_hit = True
+
+        # ── 上下文超限自动恢复 ──
+        if self._context_limit_hit:
+            self._context_limit_hit = False
+            if self._context_retries < self._MAX_CONTEXT_RETRIES:
+                self._context_retries += 1
+                self.text_received.emit(
+                    f"\n\n--- [上下文自动清理] 第 {self._context_retries}/{self._MAX_CONTEXT_RETRIES} 次，继续执行 ---\n"
+                )
+                partial = self._result_text[:3000] if self._result_text else "(无输出)"
+                compact_prompt = self._CONTEXT_COMPACT_PROMPT.format(partial_result=partial)
+                self._launch_iteration(task, compact_prompt)
+                return
+            else:
+                err = f"上下文超限，已自动清理 {self._MAX_CONTEXT_RETRIES} 次仍无法完成，任务终止"
+                self.text_received.emit(f"\n[⚠ {err}]\n")
+                self._db.update_task(task.id, status="failed", completed_at=now, error=err)
+                self._save_log(task)
+                self.task_failed.emit(task.id, err)
+                self._current_task = None
+                self._last_result = None
+                if self._loop_mode and not self._stop_requested:
+                    self._set_status("idle")
+                    self.loop_waiting.emit(PAUSE_BETWEEN_TASKS_SEC)
+                    self._loop_timer.start(PAUSE_BETWEEN_TASKS_SEC * 1000)
+                else:
+                    self._set_status("idle")
+                return
+
+        if exit_code == 0 and self._last_result:
+            current_result = self._last_result.get("result", "")
+            done_early = self._is_done_signal(current_result)
+            can_iterate = (
+                self._current_iteration < self._max_iterations
+                and not done_early
+                and not self._stop_requested
+            )
+
+            if can_iterate:
+                self._current_iteration += 1
+                self.iteration_progress.emit(self._current_iteration, self._max_iterations)
+                self.text_received.emit(
+                    f"\n\n--- 开始第 {self._current_iteration}/{self._max_iterations} 次迭代 ---\n"
+                )
+                iter_prompt = self._ITERATION_PROMPT.format(
+                    last_result=current_result[:4000]
+                )
+                self._launch_iteration(task, iter_prompt)
+                return  # don't finalize yet
+
+            if done_early:
+                self.text_received.emit(
+                    f"\n[Claude 认为已无需优化，第 {self._current_iteration} 轮提前结束]\n"
+                )
+
             self._db.update_task(
                 task.id,
                 status="done",
                 completed_at=now,
-                result=result_info.get("result"),
-                cost_usd=result_info.get("cost_usd"),
-                input_tokens=result_info.get("input_tokens"),
-                output_tokens=result_info.get("output_tokens"),
-                num_turns=result_info.get("num_turns"),
-                duration_ms=result_info.get("duration_ms"),
+                result=self._last_result.get("result"),
+                cost_usd=self._last_result.get("cost_usd"),
+                input_tokens=self._last_result.get("input_tokens"),
+                output_tokens=self._last_result.get("output_tokens"),
+                num_turns=self._last_result.get("num_turns"),
+                duration_ms=self._last_result.get("duration_ms"),
             )
             self._save_log(task)
-            self.task_completed.emit(task.id, result_info)
+            self.task_completed.emit(task.id, self._last_result)
         else:
             error = self._result_text[:2000] if self._result_text else f"Exit code: {exit_code}"
-            self._db.update_task(
-                task.id, status="failed", completed_at=now, error=error
-            )
+            self._db.update_task(task.id, status="failed", completed_at=now, error=error)
             self._save_log(task)
             self.task_failed.emit(task.id, error)
 
         self._current_task = None
         self._last_result = None
 
-        # Continue loop if enabled
         if self._loop_mode and not self._stop_requested:
             self._set_status("idle")
             self.loop_waiting.emit(PAUSE_BETWEEN_TASKS_SEC)
@@ -331,21 +520,10 @@ class ClaudeRunner(QObject):
         else:
             self._set_status("idle")
 
-    def _on_error(self, error):
-        if error == QProcess.FailedToStart:
-            task = self._current_task
-            if task:
-                err_msg = "Failed to start claude command. Is Claude CLI installed?"
-                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self._db.update_task(task.id, status="failed", completed_at=now, error=err_msg)
-                self.task_failed.emit(task.id, err_msg)
-                self._current_task = None
-            self._set_status("idle")
-
     def _on_timeout(self):
-        if self._process and self._process.state() != QProcess.NotRunning:
+        if self._proc and self._proc.poll() is None:
             task = self._current_task
-            self._process.kill()
+            self._proc.kill()
             if task:
                 err_msg = f"Task timed out after {MAX_TASK_TIMEOUT_SEC}s"
                 now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -357,7 +535,6 @@ class ClaudeRunner(QObject):
             self._loop_mode = False
             self._set_status("idle")
             return
-
         task = self._db.get_next_pending()
         if task:
             self._launch_task(task)

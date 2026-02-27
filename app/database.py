@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status        TEXT    NOT NULL DEFAULT 'pending'
                   CHECK (status IN ('pending','running','done','failed','cancelled')),
     priority      INTEGER NOT NULL DEFAULT 0,
+    max_iterations INTEGER NOT NULL DEFAULT 1,
     result        TEXT,
     cost_usd      REAL,
     input_tokens  INTEGER,
@@ -54,6 +55,14 @@ class Database:
             self._conn.execute(_CREATE_SETTINGS_TABLE)
             self._conn.execute(_CREATE_TABLE)
             self._conn.commit()
+            # Migration: add max_iterations to existing databases
+            try:
+                self._conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN max_iterations INTEGER NOT NULL DEFAULT 1"
+                )
+                self._conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -68,6 +77,7 @@ class Database:
             prompt=row["prompt"],
             status=row["status"],
             priority=row["priority"],
+            max_iterations=row["max_iterations"],
             result=row["result"],
             cost_usd=row["cost_usd"],
             input_tokens=row["input_tokens"],
@@ -92,10 +102,11 @@ class Database:
         ).fetchone()
         return self._row_to_task(row) if row else None
 
-    def add_task(self, title: str, prompt: str, priority: int = 0) -> int:
+    def add_task(self, title: str, prompt: str, priority: int = 0,
+                 max_iterations: int = 1) -> int:
         cur = self.conn.execute(
-            "INSERT INTO tasks (title, prompt, priority) VALUES (?, ?, ?)",
-            (title, prompt, priority),
+            "INSERT INTO tasks (title, prompt, priority, max_iterations) VALUES (?, ?, ?, ?)",
+            (title, prompt, priority, max_iterations),
         )
         self.conn.commit()
         return cur.lastrowid
@@ -117,7 +128,7 @@ class Database:
         if not kwargs:
             return
         valid_fields = {
-            "title", "prompt", "status", "priority", "result",
+            "title", "prompt", "status", "priority", "max_iterations", "result",
             "cost_usd", "input_tokens", "output_tokens", "num_turns",
             "duration_ms", "error", "started_at", "completed_at",
         }

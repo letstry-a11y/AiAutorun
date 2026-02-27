@@ -1,0 +1,11 @@
+{
+    "python.defaultInterpreterPath": "C:\\Users\\yuyuanfang\\miniconda3\\envs\\dev_work\\python.exe",
+    "python.condaPath": "C:\\Users\\yuyuanfang\\miniconda3\\Scripts\\conda.exe",
+    "terminal.integrated.defaultProfile.windows": "Command Prompt",
+    "terminal.integrated.profiles.windows": {
+        "Command Prompt": {
+            "path": "cmd.exe",
+            "args": ["/K", "C:\\Users\\yuyuanfang\\miniconda3\\Scripts\\activate.bat C:\\Users\\yuyuanfang\\miniconda3\\envs\\dev_work"]
+        }
+    }
+}
