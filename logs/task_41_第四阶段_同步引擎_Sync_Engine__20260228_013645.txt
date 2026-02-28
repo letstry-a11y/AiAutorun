@@ -1,0 +1,103 @@
+=== Task #41: 第四阶段：同步引擎（Sync Engine） ===
+Time: 20260228_013645
+Prompt:
+**阶段目标**：打通客户端与服务器的数据链路。
+
+---
+
+#### Task 4.1：上传流程逻辑
+
+**目标**：实现完整的文件上传到服务器流程。
+
+**实现要点**：
+1. 从变更队列取出待上传文件
+2. 调用分块逻辑，生成块列表
+3. 批量查重（`/sync/check-hashes`），确定需上传的块
+4. 上传缺失块（`/sync/upload-block`）
+5. 发送 Commit 请求（`/sync/commit`），更新服务端文件元数据
+
+**涉及接口**：
+- `POST /sync/commit` → `{node_id, version_id, block_ids, parent_version_id}`
+
+**验收标准**：
+- 首次上传文件：所有块被上传，元数据写入服务端
+- 修改文件后再次上传：仅变化的块被重新上传
+- 相同内容文件：查重后无块被上传（秒传）
+
+---
+
+#### Task 4.2：下载逻辑
+
+**目标**：从服务器获取最新文件树并下载缺失内容。
+
+**实现要点**：
+- `GET /sync/file-tree`：获取服务端当前文件树（含各文件最新 version 和 block_ids）
+- 对比本地索引，找出需要下载的文件
+- 按 block_ids 顺序下载块，重组为完整文件
+- 写入本地后更新索引库状态
+
+**涉及接口**：
+- `GET /sync/file-tree` → `[{node_id, path, version_id, block_ids}]`
+- `GET /sync/download-block/{hash}` → `block data (bytes)`
+
+**验收标准**：
+- 新设备登录后，能下载全部已同步文件
+- 服务端文件更新后，客户端能增量下载（仅新块）
+- 下载完成后文件哈希与服务端一致
+
+---
+
+#### Task 4.3：异步传输
+
+**目标**：用异步并发提高传输效率。
+
+**实现要点**：
+- 将同步引擎改为 `async/await` 架构
+- 使用 `httpx.AsyncClient` 替代同步请求
+- 多块并发上传：`asyncio.gather(*[upload_block(b) for b in missing_blocks])`
+- 并发数可配置（默认 5，防止服务端过载）
+- 添加进度回调接口
+
+**涉及文件**：
+- `client/sync/engine.py`（重构为 async）
+- `client/sync/uploader.py`
+
+**验收标准**：
+- 并发上传速度明显优于串行（多块文件测试）
+- 并发数超过配置值时自动排队
+- 单块上传失败时不影响其他块（独立重试）
+
+---
+
+============================================================
+
+所有测试通过。以下是改进的总结：
+
+## 改进内容
+
+### 1. 服务端 - N+1 查询问题修复 (`server/api/sync.py`)
+- **问题**: `get_file_tree` 函数为每个文件节点单独查询父节点路径和block hashes，导致大量数据库查询
+- **改进**: 改为批量查询 - 一次性获取所有节点信息、构建节点映射表、批量获取所有block hashes
+- **效果**: 从 O(N) 次查询降为 O(1) 次查询
+
+### 2. 客户端 - 数据库扩展 (`client/index/models.py` & `client/index/local_db.py`)
+- **新增字段**: `FileRecord` 添加了 `version_id` 和 `node_id` 字段
+- **数据库迁移**: SQLite表新增 `version_id` 和 `node_id` 列
+- **方法更新**: `get_record`, `upsert_record`, `upsert_records_batch`, `get_all_records`, `get_records_by_status` 都已更新支持新字段
+
+### 3. 客户端 - 版本冲突重试机制 (`client/sync/engine.py`)
+- **问题**: 上传文件时版本冲突会导致失败，没有重试机制
+- **改进**: 
+  - `upload_file` 增加 `max_retries` 参数（默认3次）
+  - 检测到409冲突时自动刷新本地记录并重试
+  - 每次重试增加指数退避
+
+### 4. 客户端 - 同步状态查询 (`client/sync/engine.py`)
+- **新增**: `get_sync_status()` 方法，返回各状态的文件数量统计
+
+### 测试结果
+```
+37 passed, 1 warning in 0.26s
+```
+
+[DONE]

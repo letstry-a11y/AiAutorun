@@ -1,0 +1,47 @@
+=== Task #35: 项目背景 ===
+Time: 20260228_002853
+Prompt:
+本项目旨在开发一个基于 Python 的中心化多设备文件同步系统。
+
+**核心逻辑**：文件分块 → 哈希去重 → 增量同步 → 冲突解决
+
+系统采用客户端-服务器架构：服务端负责元数据管理与物理块存储，客户端负责监控本地变更并与服务端同步。通过内容寻址存储（CAS）确保相同内容只存储一次，通过版本号机制检测和处理多设备冲突。
+
+---
+
+============================================================
+
+**Task 1.1 环境搭建** 已完成！
+
+### 完成内容
+
+| 文件 | 说明 |
+|------|------|
+| `pyproject.toml` | 项目配置，包含所有依赖 |
+| `requirements.txt` | pip 依赖列表 |
+| `docker-compose.yml` | PostgreSQL + MinIO 服务 |
+| `.env.example` | 环境变量模板 |
+| `server/main.py` | FastAPI 入口，包含 `/health` 和 `/` 接口 |
+| `server/core/config.py` | 配置管理（Pydantic Settings） |
+| `server/__init__.py` 等 | 包初始化文件 |
+
+### 启动验证
+
+```bash
+# 1. 启动数据库
+docker compose up -d
+
+# 2. 安装依赖
+pip install -r requirements.txt
+
+# 3. 启动服务
+uvicorn server.main:app --reload
+
+# 4. 访问
+# http://localhost:8000/health  → {"status":"ok"}
+# http://localhost:8000/docs   → Swagger UI
+```
+
+---
+
+是否继续实现 **Task 1.2：数据库建模**？需要定义 User、Device、FileNode、FileVersion、Block 等数据模型。

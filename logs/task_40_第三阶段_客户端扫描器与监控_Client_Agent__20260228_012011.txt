@@ -1,0 +1,133 @@
+=== Task #40: 第三阶段：客户端扫描器与监控（Client Agent） ===
+Time: 20260228_012011
+Prompt:
+**阶段目标**：让客户端感知本地文件的变化。
+
+---
+
+#### Task 3.1：本地索引库
+
+**目标**：在客户端建立本地文件状态数据库。
+
+**实现要点**：
+- 使用 SQLite（`~/.sync/local_index.db`）记录同步状态
+- 表结构：`FileRecord(path, mtime, size, last_synced_hash, status)`
+- `status` 枚举：`synced / modified / new / deleted`
+- 提供 CRUD 接口：`get_record`, `upsert_record`, `mark_deleted`
+
+**涉及文件**：
+- `client/index/local_db.py`
+- `client/index/models.py`
+
+**验收标准**：
+- 首次运行时自动创建数据库文件
+- 可正确记录和查询文件状态
+- 并发读写安全（WAL 模式）
+
+---
+
+#### Task 3.2：全量扫描逻辑
+
+**目标**：启动时扫描同步文件夹，找出变化的文件。
+
+**实现要点**：
+- 递归遍历同步目录，获取所有文件的 `path + mtime + size`
+- 与本地索引库对比，分类为：新增 / 修改（mtime 变化）/ 删除（索引有但磁盘无）
+- 输出变更列表 `List[ChangeEvent]`
+- 忽略规则支持（`.syncignore` 文件，类似 `.gitignore`）
+
+**涉及文件**：
+- `client/scanner/full_scan.py`
+- `client/scanner/ignore_rules.py`
+
+**验收标准**：
+- 新增文件能被正确检测
+- 修改文件（仅更新 mtime）能被检测，未修改文件不在变更列表
+- 删除文件能被检测
+- `.syncignore` 中的路径被跳过
+
+---
+
+#### Task 3.3：实时监控
+
+**目标**：用 Watchdog 监听文件系统事件，实现近实时同步。
+
+**实现要点**：
+- 集成 `watchdog` 库，监听同步目录
+- 捕获事件类型：`FileCreatedEvent / FileModifiedEvent / FileDeletedEvent / FileMovedEvent`
+- 事件去抖：短时间内多次修改同一文件只触发一次（防止写入中触发）
+- 将事件推入线程安全的 `Queue`，由同步引擎消费
+
+**涉及文件**：
+- `client/watcher/fs_watcher.py`
+- `client/watcher/debouncer.py`
+
+**验收标准**：
+- 创建/修改/删除文件后 1 秒内事件进入队列
+- 快速连续写入同一文件只产生一个事件
+- 监控器可优雅停止（`stop()` 方法）
+
+---
+
+============================================================
+
+所有测试通过。以下是本次代码审查和优化的总结：
+
+## 改进内容
+
+### 1. shared/chunker.py
+- **消除代码重复**：`chunk_file()` 函数现在直接调用 `chunk_file_stream()` 并将结果转换为列表，避免了重复的验证逻辑和文件读取代码
+- 代码行数从 72 行减少到 50 行，更加简洁
+
+### 2. client/index/local_db.py
+- **优化批量删除操作**：`mark_deleted_batch()` 方法现在使用 `executemany` 进行批量更新，而不是循环执行单独的 UPDATE 语句
+- 这减少了数据库往返次数，提高了性能
+
+## 测试结果
+- 37 个测试全部通过
+
+## 优化后的代码
+
+### shared/chunker.py
+```python
+def chunk_file(
+    path: Union[str, Path],
+    block_size: int = 4 * 1024 * 1024,  # 4MB default
+    include_data: bool = True
+) -> List[BlockInfo]:
+    """
+    Split a file and calculate hashes.
+
+ into fixed-size blocks    Args:
+        path: Path to the file to chunk
+        block_size: Size of each block in bytes (default 4MB)
+        include_data: Whether to include block data in result (default True).
+                      Set to False for memory efficiency with large files.
+
+    Returns:
+        List of BlockInfo objects, one for each block
+
+    Raises:
+        FileNotFoundError: If the file doesn't exist
+        PermissionError: If the file can't be read
+    """
+    return list(chunk_file_stream(path, block_size, include_data))
+```
+
+### client/index/local_db.py (mark_deleted_batch 部分)
+```python
+def mark_deleted_batch(self, paths: List[str]) -> None:
+    if not paths:
+        return
+
+    with self._lock:
+        with self._get_connection() as conn:
+            # Use executemany for batch update
+            data = [(FileStatus.DELETED.value, path) for path in paths]
+            conn.executemany(
+                "UPDATE file_records SET status = ? WHERE path = ?",
+                data,
+            )
+```
+
+[DONE]

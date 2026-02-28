@@ -1,0 +1,240 @@
+=== Task #39: 第二阶段：内容寻址存储（CAS - Content Addressable Storage） ===
+Time: 20260228_010508
+Prompt:
+**阶段目标**：处理文件的物理存储，确保同一份数据只存储一次。
+
+---
+
+#### Task 2.1：分块逻辑实现
+
+**目标**：编写文件分块工具，生成块指纹。
+
+**实现要点**：
+- 将文件切分为固定大小的块（默认 4MB，可配置）
+- 对每个块计算 SHA-256 哈希作为唯一标识
+- 最后一块允许小于 4MB
+- 提供 `chunk_file(path) -> List[BlockInfo]` 接口
+- `BlockInfo`：`{hash: str, data: bytes, index: int, size: int}`
+
+**涉及文件**：
+- `shared/chunker.py`
+- `shared/models.py`（BlockInfo 数据类）
+
+**验收标准**：
+- 对同一文件多次分块结果完全一致
+- 修改文件一个字节后，仅对应块的哈希发生变化
+- 单元测试覆盖边界情况（空文件、单块文件、多块文件）
+
+---
+
+#### Task 2.2：块存储 API
+
+**目标**：实现块的查重检查和上传接口。
+
+**实现要点**：
+- `POST /sync/check-hashes`：接收哈希列表，返回服务端已有哪些块（秒传判断）
+- `POST /sync/upload-block`：接收块数据，保存到存储路径，记录到 `Block` 表
+- 上传前验证块哈希与内容是否一致（防止数据损坏）
+
+**涉及接口**：
+- `POST /sync/check-hashes` → `{existing: [hash1, hash2, ...], missing: [...]}`
+- `POST /sync/upload-block` → `{block_id, hash, stored: true}`
+
+**验收标准**：
+- 已上传的块通过 check-hashes 正确识别（不重复传输）
+- 上传块后可在数据库查到对应记录
+- 哈希不匹配时返回 `400 Bad Request`
+
+---
+
+#### Task 2.3：存储路径优化
+
+**目标**：优化文件系统布局，防止单目录文件过多。
+
+**实现要点**：
+- 根据哈希前两位创建子目录：`storage/af/af12abc...bin`
+- 路径生成函数：`get_block_path(hash: str) -> Path`
+- 目录自动创建（`mkdir -p`）
+- 配置存储根目录（从环境变量读取）
+
+**涉及文件**：
+- `server/storage/local_storage.py`
+- `server/core/config.py`（`STORAGE_ROOT` 配置项）
+
+**验收标准**：
+- 上传 1000 个块后，存储目录下子目录均衡分布
+- 根据哈希可确定性地计算出存储路径
+- 块文件可通过路径正确读取
+
+---
+
+============================================================
+
+---
+
+## 优化总结
+
+### 1. `server/api/sync.py` - 移除重复验证
+- 移除了 `_is_valid_hex_hash` 函数（与 schema 中的 `SHA256_HEX_PATTERN` 重复）
+- 移除了 `check_hashes` 中多余的hash验证循环（schema 已在请求入口验证）
+- 移除了未使用的 `SHA256_HEX_PATTERN` 导入
+
+### 2. `shared/chunker.py` - 代码已足够简洁
+- 保留了 `block_size <= 0` 验证（空数据时需要提前返回空列表）
+
+---
+
+## 测试结果
+
+所有 **37 个测试** 通过！
+
+---
+
+## 最终代码
+
+### server/api/sync.py
+```python
+import asyncio
+import hashlib
+import logging
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+
+from server.models.base import get_db
+from server.models import Block
+from server.schemas import (
+    CheckHashesRequest,
+    CheckHashesResponse,
+    UploadBlockRequest,
+    UploadBlockResponse,
+)
+from import write_block, server.storage.local_storage block_exists
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/sync", tags=["sync"])
+
+
+@router.post("/check-hashes", response_model=CheckHashesResponse)
+async def check_hashes(
+    request: CheckHashesRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check which block hashes already exist on the server.
+
+    This is used for deduplication - if a client has blocks that already
+    exist on the server, they don't need to upload them again (秒传).
+    """
+    # Note: hash validation is already done by CheckHashesRequest schema
+
+    # Query database for existing hashes
+    result = await db.execute(
+        select(Block.hash).where(Block.hash.in_(request.hashes))
+    )
+    existing_hashes = set(row[0] for row in result.fetchall())
+
+    # Check filesystem for blocks not in database (async)
+    missing_from_db = [h for h in request.hashes if h not in existing_hashes]
+    if missing_from_db:
+        # Use asyncio.to_thread to avoid blocking the event loop
+        filesystem_existing = await asyncio.gather(
+            *[asyncio.to_thread(block_exists, h) for h in missing_from_db]
+        )
+        filesystem_existing_set = {
+            h for h, exists in zip(missing_from_db, filesystem_existing) if exists
+        }
+    else:
+        filesystem_existing_set = set()
+
+    all_existing = existing_hashes | filesystem_existing_set
+    requested_set = set(request.hashes)
+
+    existing = list(all_existing & requested_set)
+    missing = list(requested_set - all_existing)
+
+    return CheckHashesResponse(
+        existing=existing,
+        missing=missing,
+    )
+
+
+@router.post("/upload-block", response_model=UploadBlockResponse)
+async def upload_block(
+    request: UploadBlockRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Upload a block to the server.
+
+    The server verifies that the hash matches the uploaded data before
+    storing it. If the hash doesn't match, returns 400 Bad Request.
+    """
+    hash_value = request.hash
+    data = request.data
+
+    # Note: hash validation is already done by UploadBlockRequest schema
+
+    # Verify hash matches data
+    actual_hash = hashlib.sha256(data).hexdigest()
+    if actual_hash != hash_value:
+        logger.warning(f"Hash mismatch: expected {hash_value}, got {actual_hash}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hash mismatch: data doesn't match provided hash",
+        )
+
+    # Check if block already exists in database
+    result = await db.execute(select(Block).where(Block.hash == hash_value))
+    existing_block = result.scalar_one_or_none()
+
+    if existing_block:
+        # Block already exists, just return existing record
+        return UploadBlockResponse(
+            block_id=existing_block.id,
+            hash=hash_value,
+            stored=False,  # Not newly stored
+        )
+
+    # Also check filesystem (async)
+    exists_on_fs = await asyncio.to_thread(block_exists, hash_value)
+    if exists_on_fs:
+        # Block exists on filesystem but not in database, create record
+        new_block = Block(
+            hash=hash_value,
+            size=len(data),
+            storage_path=None,  # Will be determined by get_block_path
+        )
+        db.add(new_block)
+        await db.commit()
+        await db.refresh(new_block)
+
+        return UploadBlockResponse(
+            block_id=new_block.id,
+            hash=hash_value,
+            stored=False,
+        )
+
+    # Write block to storage
+    storage_path = write_block(hash_value, data)
+    logger.info(f"Stored block {hash_value} at {storage_path}")
+
+    # Create database record
+    new_block = Block(
+        hash=hash_value,
+        size=len(data),
+        storage_path=str(storage_path),
+    )
+    db.add(new_block)
+    await db.commit()
+    await db.refresh(new_block)
+
+    return UploadBlockResponse(
+        block_id=new_block.id,
+        hash=hash_value,
+        stored=True,
+    )
+```
+
+[DONE]

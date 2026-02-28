@@ -1,0 +1,99 @@
+=== Task #42: 第五阶段：冲突处理与鲁棒性（Advanced Features） ===
+Time: 20260228_014640
+Prompt:
+**阶段目标**：处理多设备并发修改同一文件的冲突场景。
+
+---
+
+#### Task 5.1：冲突检测
+
+**目标**：在服务端检测并标记版本冲突。
+
+**实现要点**：
+- Commit 请求中携带 `parent_version_id`（客户端已知的最新版本 ID）
+- 服务端校验：若当前 `latest_version_id != parent_version_id`，判定为冲突
+- 冲突时返回 `409 Conflict`，携带当前最新版本信息
+- 正常提交时更新 `latest_version_id`
+
+**涉及接口**：
+- `POST /sync/commit` 响应：成功 `{version_id}` / 冲突 `{conflict: true, latest_version}`
+
+**验收标准**：
+- 模拟两个设备同时修改同一文件：后提交方收到 409
+- 无并发冲突时正常提交返回 200
+- 冲突信息包含足够信息让客户端决策
+
+---
+
+#### Task 5.2：副本策略
+
+**目标**：冲突发生时自动保留双方版本。
+
+**实现要点**：
+- 客户端收到 409 后，将本地冲突文件重命名：
+  `report.docx` → `report_(冲突自_设备A_2024-01-15).docx`
+- 将重命名后的文件作为新文件上传（走正常上传流程）
+- 同时下载服务端最新版本覆盖原路径
+- 用户可在界面查看冲突记录
+
+**涉及文件**：
+- `client/sync/conflict_resolver.py`
+
+**验收标准**：
+- 冲突后本地存在两个文件：服务端版本（原名）+ 本地冲突副本（带标注名）
+- 两个版本均被同步到服务端（可在版本历史中查看）
+- 冲突事件被记录到日志
+
+---
+
+#### Task 5.3：状态通知
+
+**目标**：服务端更新时主动通知其他在线客户端。
+
+**实现要点**：
+- 实现长轮询接口：`GET /sync/poll?since_version={version_id}`
+- 客户端每隔 30 秒轮询一次，有更新时立即触发下载流程
+- 可选：升级为 WebSocket（`/ws/sync`）实现推送
+- 通知携带变更摘要（哪些文件更新了）
+
+**涉及接口**：
+- `GET /sync/poll?since_version=123` → `{has_updates: bool, changes: [...]}`
+- （可选）`WS /ws/sync` → 实时推送变更事件
+
+**验收标准**：
+- 设备 A 上传文件后，设备 B 在 30 秒内收到通知并开始下载
+- 服务端无更新时长轮询在超时后返回（不空转）
+- 客户端离线后重连能正确同步离线期间的变更
+
+---
+
+============================================================
+
+## 优化完成
+
+### 修改总结
+
+**1. server/api/sync.py - poll_changes 优化**
+- 提取公共逻辑到 `get_changes_since()` 辅助函数，消除重复代码
+- 添加 `from typing import List` 导入
+- 保持轮询间隔为 1 秒检查一次，代码更清晰
+
+**2. client/sync/conflict_resolver.py - 路径处理优化**
+- `_generate_conflict_filename()` 现在保留原有的目录结构
+- 例如：`dir/file.txt` 冲突后会变成 `dir/file_(conflict_from_device1_2024-01-15).txt`
+
+**3. client/sync/engine.py - SyncPoller 优化**
+- 在 `_poll_loop` 中添加了 `if self._running:` 检查，确保在取消任务时不会执行多余的 sleep
+
+### 测试结果
+
+```
+37 passed, 1 warning in 0.27s
+```
+
+所有测试通过，模块导入正常：
+- `server.api.sync` ✅
+- `client.sync.engine` ✅
+- `client.sync.conflict_resolver` ✅
+
+[DONE]

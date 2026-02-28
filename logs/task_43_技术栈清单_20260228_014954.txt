@@ -1,0 +1,49 @@
+=== Task #43: 技术栈清单 ===
+Time: 20260228_014954
+Prompt:
+| 分类 | 技术选型 |
+|------|---------|
+| 后端框架 | FastAPI（高性能，原生异步支持） |
+| 服务端数据库 | PostgreSQL（关系型，支持复杂查询） |
+| 客户端数据库 | SQLite（轻量，无需独立服务） |
+| 对象存储 | 本地文件系统（初期）/ MinIO（后期扩展） |
+| 文件监控 | Watchdog |
+| 网络请求 | httpx（支持 HTTP/2 和 async） |
+| 数据序列化 | Pydantic v2 |
+| 并发处理 | asyncio |
+| 认证 | JWT（python-jose） |
+| 密码哈希 | bcrypt（passlib） |
+| 数据库迁移 | Alembic |
+| 容器化 | Docker + Docker Compose |
+
+============================================================
+
+## 代码审查与优化完成
+
+### 已完成的改进
+
+1. **修复了已弃用的 API** (`server/api/sync.py:489-492`)
+   - 将 `asyncio.get_event_loop()` 替换为 `asyncio.get_running_loop()`
+   - 这解决了 Python 3.10+ 的弃用警告
+
+2. **预编译正则表达式** (`server/api/sync.py:27, 391`)
+   - 将 `re.match(r"^[a-f0-9]{64}$", hash)` 改为使用预编译的 `_HASH_PATTERN`
+   - 避免每次请求都重新编译正则表达式，提升性能
+
+3. **添加并发上传支持** (`client/sync/engine.py:upload_pending`)
+   - 将串行上传改为使用 `asyncio.gather()` 并发处理
+   - 显著提升多文件上传效率
+
+4. **添加并发下载支持** (`client/sync/engine.py:sync_down`)
+   - 将串行下载改为使用 `asyncio.gather()` 并发处理
+   - 显著提升多文件下载效率
+
+### 测试结果
+
+```
+37 passed, 1 warning in 0.28s
+```
+
+所有测试通过。
+
+[DONE]
