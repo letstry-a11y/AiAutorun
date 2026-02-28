@@ -146,6 +146,11 @@ class Database:
         self.conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         self.conn.commit()
 
+    def clear_all_tasks(self):
+        """Delete all tasks from the database."""
+        self.conn.execute("DELETE FROM tasks")
+        self.conn.commit()
+
     def get_next_pending(self) -> Optional[Task]:
         row = self.conn.execute(
             "SELECT * FROM tasks WHERE status = 'pending' "

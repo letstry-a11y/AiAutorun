@@ -32,6 +32,7 @@ class ClaudeRunner(QObject):
     task_started = Signal(int)               # task_id
     task_completed = Signal(int, dict)        # task_id, result_info
     task_failed = Signal(int, str)            # task_id, error
+    task_skipped = Signal(int)                # task_id
     status_changed = Signal(str)              # idle / running / stopping
     loop_waiting = Signal(int)               # seconds until next task
     iteration_progress = Signal(int, int)    # current_iter, max_iter
@@ -173,6 +174,15 @@ class ClaudeRunner(QObject):
     # ── Internal: launch ──
 
     def _launch_task(self, task: Task):
+        # Check if prompt is empty
+        if not task.prompt or not task.prompt.strip():
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._db.update_task(task.id, status="cancelled", completed_at=now)
+            self.task_skipped.emit(task.id)
+            if self._loop_mode:
+                self._run_next_in_loop()
+            return
+
         self._current_task = task
         self._current_iteration = 1
         self._max_iterations = task.max_iterations
@@ -187,12 +197,27 @@ class ClaudeRunner(QObject):
             self.iteration_progress.emit(1, self._max_iterations)
 
         work_dir = self._work_dir if os.path.isdir(self._work_dir) else ROOT_DIR
-        cmd = [CLAUDE_CMD, "-p", task.prompt] + CLAUDE_ARGS
+
+        # Process prompt: escape lines starting with dash to avoid CLI argument parsing issues
+        processed_prompt = task.prompt
+        lines = processed_prompt.split('\n')
+        escaped_lines = []
+        for line in lines:
+            # If line starts with dash (option-like), add a leading space
+            if line.strip().startswith('-'):
+                escaped_lines.append(' ' + line)
+            else:
+                escaped_lines.append(line)
+        processed_prompt = '\n'.join(escaped_lines)
+
+        cmd = [CLAUDE_CMD, "-p", processed_prompt] + CLAUDE_ARGS
 
         # Build clean env: remove Claude Code nested-session markers
         env = os.environ.copy()
-        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
-            env.pop(key, None)
+        # Remove all CLAUDE_CODE related environment variables
+        for key in list(env.keys()):
+            if key.startswith("CLAUDE_CODE") or key.startswith("CLAUDECODE"):
+                env.pop(key, None)
 
         try:
             self._proc = subprocess.Popen(
@@ -250,11 +275,24 @@ class ClaudeRunner(QObject):
         """Start a new subprocess for an iteration (no DB status change)."""
         self._reset_parse_state()
         work_dir = self._work_dir if os.path.isdir(self._work_dir) else ROOT_DIR
-        cmd = [CLAUDE_CMD, "-p", prompt] + CLAUDE_ARGS
+
+        # Process prompt: escape lines starting with dash to avoid CLI argument parsing issues
+        lines = prompt.split('\n')
+        escaped_lines = []
+        for line in lines:
+            if line.strip().startswith('-'):
+                escaped_lines.append(' ' + line)
+            else:
+                escaped_lines.append(line)
+        processed_prompt = '\n'.join(escaped_lines)
+
+        cmd = [CLAUDE_CMD, "-p", processed_prompt] + CLAUDE_ARGS
 
         env = os.environ.copy()
-        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
-            env.pop(key, None)
+        # Remove all CLAUDE_CODE related environment variables
+        for key in list(env.keys()):
+            if key.startswith("CLAUDE_CODE") or key.startswith("CLAUDECODE"):
+                env.pop(key, None)
 
         try:
             self._proc = subprocess.Popen(

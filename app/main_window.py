@@ -93,6 +93,12 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        clear_action = QAction("清除所有任务(&C)", self)
+        clear_action.triggered.connect(self._on_clear_all_tasks)
+        file_menu.addAction(clear_action)
+
+        file_menu.addSeparator()
+
         exit_action = QAction("\u9000\u51fa(&Q)", self)
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
@@ -257,6 +263,25 @@ class MainWindow(QMainWindow):
             self._task_list.refresh()
             self._update_statusbar()
             self._status_label.setText(f"\u5df2\u5bfc\u5165 {len(batch)} \u4e2a\u4efb\u52a1")
+
+    def _on_clear_all_tasks(self):
+        """Clear all tasks from the database."""
+        from PySide6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self,
+            "确认清除",
+            "确定要清除所有任务吗？此操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._db.clear_all_tasks()
+            self._task_list.refresh()
+            self._task_detail.clear()
+            self._output_panel.clear()
+            self._result_panel.clear()
+            self._update_statusbar()
+            self._status_label.setText("已清除所有任务")
 
     # ── Slots: Work directory ──
 
